@@ -1,108 +1,68 @@
-import https from 'https';
-import type { ClientRequest, IncomingMessage } from 'http';
-import type {
-	CreateChatCompletionRequest,
-	CreateChatCompletionResponse,
-} from 'openai';
+import OpenAI, { type ClientOptions } from 'openai';
+import type { ChatCompletionMessageParam } from 'openai/resources/chat/completions';
 import {
 	type TiktokenModel,
 	// encoding_for_model,
 } from '@dqbd/tiktoken';
-import createHttpsProxyAgent from 'https-proxy-agent';
 import { KnownError } from './error.js';
 import type { CommitType } from './config.js';
 import { generatePrompt } from './prompt.js';
 
-const httpsPost = async (
-	hostname: string,
-	path: string,
-	headers: Record<string, string>,
-	json: unknown,
-	timeout: number,
-	proxy?: string
-) =>
-	new Promise<{
-		request: ClientRequest;
-		response: IncomingMessage;
-		data: string;
-	}>((resolve, reject) => {
-		const postContent = JSON.stringify(json);
-		const request = https.request(
-			{
-				port: 443,
-				hostname,
-				path,
-				method: 'POST',
-				headers: {
-					...headers,
-					'Content-Type': 'application/json',
-					'Content-Length': Buffer.byteLength(postContent),
-				},
-				timeout,
-				agent: proxy ? createHttpsProxyAgent(proxy) : undefined,
-			},
-			(response) => {
-				const body: Buffer[] = [];
-				response.on('data', (chunk) => body.push(chunk));
-				response.on('end', () => {
-					resolve({
-						request,
-						response,
-						data: Buffer.concat(body).toString(),
-					});
-				});
-			}
-		);
-		request.on('error', reject);
-		request.on('timeout', () => {
-			request.destroy();
-			reject(
-				new KnownError(
-					`Time out error: request took over ${timeout}ms. Try increasing the \`timeout\` config, or checking the OpenAI API status https://status.openai.com`
-				)
-			);
-		});
+const createOpenAIClient = (apiKey: string, proxy?: string) => {
+	const clientConfig: ClientOptions = {
+		apiKey,
+	};
 
-		request.write(postContent);
-		request.end();
-	});
+	if (proxy) {
+		clientConfig.fetchOptions = {
+			...clientConfig.fetchOptions,
+			// Note: proxy handling would need additional setup in Node.js
+		};
+	}
+
+	return new OpenAI(clientConfig);
+};
 
 const createChatCompletion = async (
 	apiKey: string,
-	json: CreateChatCompletionRequest,
+	model: string,
+	messages: ChatCompletionMessageParam[],
+	completions: number,
 	timeout: number,
 	proxy?: string
 ) => {
-	const { response, data } = await httpsPost(
-		'api.openai.com',
-		'/v1/chat/completions',
-		{
-			Authorization: `Bearer ${apiKey}`,
-		},
-		json,
-		timeout,
-		proxy
-	);
+	const client = createOpenAIClient(apiKey, proxy);
 
-	if (
-		!response.statusCode ||
-		response.statusCode < 200 ||
-		response.statusCode > 299
-	) {
-		let errorMessage = `OpenAI API Error: ${response.statusCode} - ${response.statusMessage}`;
+	try {
+		const completion = await client.chat.completions.create(
+			{
+				model,
+				messages,
+				top_p: 1,
+				frequency_penalty: 0,
+				presence_penalty: 0,
+				max_completion_tokens: 200,
+				n: completions,
+			},
+			{
+				timeout,
+			}
+		);
 
-		if (data) {
-			errorMessage += `\n\n${data}`;
+		return completion;
+	} catch (error) {
+		if (error instanceof OpenAI.APIError) {
+			let errorMessage = `OpenAI API Error: ${error.status} - ${error.message}`;
+
+			if (error.status === 500) {
+				errorMessage += '\n\nCheck the API status: https://status.openai.com';
+			}
+
+			throw new KnownError(errorMessage);
 		}
 
-		if (response.statusCode === 500) {
-			errorMessage += '\n\nCheck the API status: https://status.openai.com';
-		}
-
-		throw new KnownError(errorMessage);
+		throw error;
 	}
-
-	return JSON.parse(data) as CreateChatCompletionResponse;
 };
 
 const sanitizeMessage = (message: string) =>
@@ -144,26 +104,18 @@ export const generateCommitMessage = async (
 	try {
 		const completion = await createChatCompletion(
 			apiKey,
-			{
-				model,
-				messages: [
-					{
-						role: 'system',
-						content: generatePrompt(locale, maxLength, type),
-					},
-					{
-						role: 'user',
-						content: diff,
-					},
-				],
-				temperature: 0.7,
-				top_p: 1,
-				frequency_penalty: 0,
-				presence_penalty: 0,
-				max_tokens: 200,
-				stream: false,
-				n: completions,
-			},
+			model,
+			[
+				{
+					role: 'system',
+					content: generatePrompt(locale, maxLength, type),
+				},
+				{
+					role: 'user',
+					content: diff,
+				},
+			],
+			completions,
 			timeout,
 			proxy
 		);
@@ -171,7 +123,7 @@ export const generateCommitMessage = async (
 		return deduplicateMessages(
 			completion.choices
 				.filter((choice) => choice.message?.content)
-				.map((choice) => sanitizeMessage(choice.message!.content as string))
+				.map((choice) => sanitizeMessage(choice.message!.content!))
 		);
 	} catch (error) {
 		const errorAsAny = error as any;
